@@ -33,9 +33,7 @@ locks = WeakValueDictionary()
 
 WELCOME = (
     "<b>You're one click away from exploring automated trading with AlgoLabs.</b>\n\n"
-    "Would you like to start with a free trial or a paid package?\n\n"
-    "Trading involves risk, including loss of capital. Earnings are not guaranteed.\n\n"
-    f"We will send a follow-up every 4 hours (up to {MAX_REMINDERS}). Send /stop to unsubscribe."
+    "Would you like to start with a free trial or a paid package?"
 )
 INTRO = (
     '<b>Welcome to AlgoLabs!</b>\n\n'
@@ -68,10 +66,8 @@ STORIES = [
         'A smarter approach to tracking every detail of the trading journey!'
     ),
 ]
-DISCLOSURE = '\n\n<i>Client-supplied example; not independently verified or necessarily typical. Past performance does not guarantee future results. Trading may result in losses.</i>'
 QUESTION = (
-    '<b>Would you like to explore AlgoLabs for your own trading strategy?</b>\n\n'
-    'Results vary and similar profits are not guaranteed.'
+    '<b>Would you like to try AlgoLabs with your own trading strategy?</b>'
 )
 
 class Store:
@@ -119,17 +115,17 @@ def lock_for(chat_id):
     return lock
 
 def cb(text, data):
-    return InlineKeyboardButton(text=text, callback_data=data)
+    return InlineKeyboardButton(text=text, callback_data=data, style='success' if data in ('free', 'yes') else None)
 
 def kb(*buttons):
     return InlineKeyboardMarkup(inline_keyboard=[[button] for button in buttons])
 
 def contact_button(package):
-    return InlineKeyboardButton(text='Proceed', url=f'https://t.me/{SUPPORT}?text={quote(SUPPORT_MESSAGE, safe="")}')
+    return InlineKeyboardButton(text='Proceed', style='success', url=f'https://t.me/{SUPPORT}?text={quote(SUPPORT_MESSAGE, safe="")}')
 
-def contact_keyboard(row):
+def contact_keyboard(row, reminder=False):
     buttons = [contact_button(row['package'])]
-    if row['reminders']:
+    if reminder and row['reminders']:
         buttons.append(cb('Stop reminders', 'reminders_off'))
     return kb(*buttons)
 
@@ -178,7 +174,7 @@ async def send_proofs(bot, chat_id):
     proof_ids = json.loads(row['proof_ids'])
     for photo, caption in STORIES[len(proof_ids):]:
         sent = await bot.send_photo(chat_id, FSInputFile(ROOT / 'images' / photo),
-                                    caption=caption + DISCLOSURE)
+                                    caption=caption)
         proof_ids.append(sent.message_id)
         store.set(chat_id, proof_ids=json.dumps(proof_ids))
     sent = await bot.send_message(chat_id, QUESTION,
@@ -196,7 +192,7 @@ async def advance(bot, chat_id):
 async def contact(bot, chat_id, reminder=False):
     row = store.get(chat_id)
     text = '<b>Ready to get started?</b>\n\nMessage Our admin for a <b>FREE 60 DAY TRIAL!</b>'
-    await replace(bot, chat_id, 'contact', text, contact_keyboard(row))
+    await replace(bot, chat_id, 'contact', text, contact_keyboard(row, reminder=reminder))
 
 @dp.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
 async def start(message: Message, bot: Bot):
@@ -210,7 +206,7 @@ async def stop(message: Message, bot: Bot):
     chat_id = message.chat.id
     async with lock_for(chat_id):
         store.set(chat_id, reminders=0, reminder_due=None, next_due=None)
-        await replace(bot, chat_id, 'stopped', 'Reminders stopped. Use /start if you want to return.', kb(cb('Start again', 'restart')))
+        await replace(bot, chat_id, 'stopped', 'Reminders stopped.')
         with suppress(TelegramBadRequest, TelegramForbiddenError):
             await bot.delete_message(chat_id, message.message_id)
 
@@ -233,7 +229,7 @@ async def button(query: CallbackQuery, bot: Bot):
             await contact(bot, chat_id)
         elif stage == 'contact' and action in ('reminders_off', 'contacted'):
             store.set(chat_id, reminders=0, reminder_due=None)
-            await contact(bot, chat_id)
+            await replace(bot, chat_id, 'stopped', 'Reminders stopped.')
 
 async def process_due(bot, chat_id):
     async with lock_for(chat_id):
