@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import json
 import os
 import sqlite3
 import time
@@ -23,7 +24,6 @@ SUPPORT = os.getenv('SUPPORT_USERNAME', 'forexalgosupport').strip().lstrip('@')
 SUPPORT_MESSAGE = "hello, im interested in the trading bot, how can i get access to it?"
 DB_PATH = Path(os.getenv('DB_PATH', str(ROOT / 'data' / 'bot.sqlite3')))
 INTRO_SECONDS = max(3, int(os.getenv('INTRO_SECONDS', '8')))
-STORY_SECONDS = max(5, int(os.getenv('STORY_SECONDS', '20')))
 REMINDER_SECONDS = 4 * 60 * 60
 MAX_REMINDERS = max(1, int(os.getenv('MAX_REMINDERS', '3')))
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
@@ -34,7 +34,8 @@ locks = WeakValueDictionary()
 WELCOME = (
     "<b>You're one click away from exploring automated trading with AlgoLabs.</b>\n\n"
     "Would you like to start with a free trial or a paid package?\n\n"
-    "Trading involves risk, including loss of capital. Earnings are not guaranteed."
+    "Trading involves risk, including loss of capital. Earnings are not guaranteed.\n\n"
+    f"We will send a follow-up every 4 hours (up to {MAX_REMINDERS}). Send /stop to unsubscribe."
 )
 INTRO = (
     '<b>Welcome to AlgoLabs!</b>\n\n'
@@ -86,6 +87,8 @@ class Store:
             next_due REAL, reminder_due REAL, reminder_count INTEGER NOT NULL DEFAULT 0,
             reminders INTEGER NOT NULL DEFAULT 0, decision TEXT NOT NULL DEFAULT ''
         )''')
+        if 'proof_ids' not in {r[1] for r in self.conn.execute('PRAGMA table_info(users)')}:
+            self.conn.execute("ALTER TABLE users ADD COLUMN proof_ids TEXT NOT NULL DEFAULT '[]'")
         self.conn.commit()
 
     def get(self, chat_id):
@@ -122,12 +125,13 @@ def kb(*buttons):
     return InlineKeyboardMarkup(inline_keyboard=[[button] for button in buttons])
 
 def contact_button(package):
-    text = 'Message support — paid package' if package == 'paid' else 'Message support — free 60-day trial'
-    return InlineKeyboardButton(text=text, url=f'https://t.me/{SUPPORT}?text={quote(SUPPORT_MESSAGE, safe="")}')
+    return InlineKeyboardButton(text='Proceed', url=f'https://t.me/{SUPPORT}?text={quote(SUPPORT_MESSAGE, safe="")}')
 
 def contact_keyboard(row):
-    toggle = cb('Stop reminders', 'reminders_off') if row['reminders'] else cb('Remind me every 4 hours', 'reminders_on')
-    return kb(contact_button(row['package']), toggle, cb('I have contacted support', 'contacted'), cb('Start again', 'restart'))
+    buttons = [contact_button(row['package'])]
+    if row['reminders']:
+        buttons.append(cb('Stop reminders', 'reminders_off'))
+    return kb(*buttons)
 
 async def remove_old(bot, chat_id, message_id):
     if not message_id:
@@ -142,63 +146,56 @@ async def remove_old(bot, chat_id, message_id):
     except TelegramForbiddenError:
         pass
 
-async def replace(bot, chat_id, stage, text, markup=None, photo=None, delay=None):
-    old = store.get(chat_id)['last_message']
-    if photo:
-        sent = await bot.send_photo(chat_id, FSInputFile(ROOT / 'images' / photo), caption=text, reply_markup=markup)
-    else:
-        sent = await bot.send_message(chat_id, text, reply_markup=markup)
-    store.set(chat_id, stage=stage, last_message=sent.message_id,
+async def clean_messages(bot, chat_id, ids):
+    for message_id in dict.fromkeys(ids):
+        if message_id:
+            try:
+                await remove_old(bot, chat_id, message_id)
+            except Exception:
+                log.exception('Old message cleanup failed')
+
+async def replace(bot, chat_id, stage, text, markup=None, delay=None):
+    row = store.get(chat_id)
+    old = [row['last_message'], *json.loads(row['proof_ids'])]
+    sent = await bot.send_message(chat_id, text, reply_markup=markup)
+    store.set(chat_id, stage=stage, last_message=sent.message_id, proof_ids='[]',
               next_due=(time.time() + delay) if delay else None)
-    if old != sent.message_id:
-        try:
-            await remove_old(bot, chat_id, old)
-        except Exception:
-            log.exception('Old message cleanup failed')
+    await clean_messages(bot, chat_id, [i for i in old if i != sent.message_id])
 
 async def welcome(bot, chat_id):
-    store.set(chat_id, package='', decision='', next_due=None, reminders=0,
-              reminder_due=None, reminder_count=0)
+    store.set(chat_id, package='', decision='', next_due=None, reminders=1,
+              reminder_due=time.time()+REMINDER_SECONDS, reminder_count=0)
     await replace(bot, chat_id, 'welcome', WELCOME,
         kb(cb('Yes, free trial', 'free'), cb('No, paid package', 'paid')))
 
 async def intro(bot, chat_id):
-    await replace(bot, chat_id, 'intro', INTRO, kb(cb('View client updates', 'next')), delay=INTRO_SECONDS)
+    await replace(bot, chat_id, 'intro', INTRO, delay=INTRO_SECONDS)
 
-async def story(bot, chat_id, number):
-    photo, caption = STORIES[number-1]
-    await replace(bot, chat_id, f'story{number}', caption + DISCLOSURE,
-                  kb(cb('Next' if number < 3 else 'Continue', 'next')), photo=photo, delay=STORY_SECONDS)
-
-async def question(bot, chat_id):
-    await replace(bot, chat_id, 'question', QUESTION,
-                  kb(cb('Yes, sign me up', 'yes'), cb('No, I will think about it', 'think')))
+async def send_proofs(bot, chat_id):
+    # Separate photos in one automatic batch, so each has its own visible caption.
+    # Keep all three visible beside the signup question until the user advances.
+    row = store.get(chat_id)
+    proof_ids = json.loads(row['proof_ids'])
+    for photo, caption in STORIES[len(proof_ids):]:
+        sent = await bot.send_photo(chat_id, FSInputFile(ROOT / 'images' / photo),
+                                    caption=caption + DISCLOSURE)
+        proof_ids.append(sent.message_id)
+        store.set(chat_id, proof_ids=json.dumps(proof_ids))
+    sent = await bot.send_message(chat_id, QUESTION,
+                                  reply_markup=kb(cb('Yes, sign me up', 'yes'), cb('No, I will think about it', 'think')))
+    store.set(chat_id, stage='question', last_message=sent.message_id, next_due=None)
+    await clean_messages(bot, chat_id, [row['last_message']])
 
 async def advance(bot, chat_id):
     stage = store.get(chat_id)['stage']
-    if stage == 'intro':
-        await story(bot, chat_id, 1)
-    elif stage == 'story1':
-        await story(bot, chat_id, 2)
-    elif stage == 'story2':
-        await story(bot, chat_id, 3)
-    elif stage == 'story3':
-        await question(bot, chat_id)
+    if stage in ('intro', 'story1', 'story2', 'story3'):
+        await send_proofs(bot, chat_id)
+    else:
+        store.set(chat_id, next_due=None)
 
 async def contact(bot, chat_id, reminder=False):
     row = store.get(chat_id)
-    if row['package'] == 'paid':
-        call = f'Message @{SUPPORT} for paid package information.'
-    else:
-        call = f'Message @{SUPPORT} for a <b>FREE 60 DAY TRIAL!</b>'
-    headline = '<b>AlgoLabs reminder</b>' if reminder else ('<b>Ready to get started?</b>' if row['decision'] == 'yes' else '<b>Take your time.</b>')
-    if row['reminders']:
-        note = f'Four-hour reminders enabled. {max(0, MAX_REMINDERS - row["reminder_count"])} remaining. You can stop them anytime.'
-    elif reminder and row['reminder_count'] >= MAX_REMINDERS:
-        note = 'This is your final scheduled reminder. You can enable a new reminder cycle if you wish.'
-    else:
-        note = f'Optional: enable a reminder every four hours (up to {MAX_REMINDERS}).'
-    text = f'{headline}\n\n{call}\n\n{note}\n\n<i>Trading involves risk. Earnings are not guaranteed.</i>'
+    text = '<b>Ready to get started?</b>\n\nMessage Our admin for a <b>FREE 60 DAY TRIAL!</b>'
     await replace(bot, chat_id, 'contact', text, contact_keyboard(row))
 
 @dp.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
@@ -231,20 +228,12 @@ async def button(query: CallbackQuery, bot: Bot):
         elif stage == 'welcome' and action in ('free', 'paid'):
             store.set(chat_id, package=action)
             await intro(bot, chat_id)
-        elif action == 'next' and stage in ('intro', 'story1', 'story2', 'story3'):
-            await advance(bot, chat_id)
         elif stage == 'question' and action in ('yes', 'think'):
             store.set(chat_id, decision=action)
             await contact(bot, chat_id)
-        elif stage == 'contact' and action == 'reminders_on':
-            store.set(chat_id, reminders=1, reminder_count=0, reminder_due=time.time()+REMINDER_SECONDS)
-            await contact(bot, chat_id)
         elif stage == 'contact' and action in ('reminders_off', 'contacted'):
             store.set(chat_id, reminders=0, reminder_due=None)
-            if action == 'contacted':
-                await replace(bot, chat_id, 'stopped', f'Thank you! Continue your conversation with @{SUPPORT}. Reminders are stopped.', kb(contact_button(row['package']), cb('Start again', 'restart')))
-            else:
-                await contact(bot, chat_id)
+            await contact(bot, chat_id)
 
 async def process_due(bot, chat_id):
     async with lock_for(chat_id):
@@ -254,9 +243,6 @@ async def process_due(bot, chat_id):
             if row['next_due'] is not None and row['next_due'] <= now:
                 await advance(bot, chat_id)
             elif row['reminders'] and row['reminder_due'] is not None and row['reminder_due'] <= now:
-                if row['stage'] != 'contact':
-                    store.set(chat_id, reminders=0, reminder_due=None)
-                    return
                 count = row['reminder_count'] + 1
                 active = count < MAX_REMINDERS
                 # Persist schedule after successful send; display remaining using updated state.

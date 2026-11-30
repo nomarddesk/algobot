@@ -18,19 +18,20 @@ Python 3.12 / aiogram / SQLite. Long polling: run a single worker, not a web ser
 5. Deploy, check logs for polling, and send /start. Do not run a local copy with the same token concurrently.
 
 ## Flow
-/start -> free/paid -> intro (8 seconds) -> three photo updates (20 seconds each) -> decision -> direct support link. Next buttons let users advance early. The previous bot message is deleted only after a new message sends successfully. Telegram generally limits message deletion to 48 hours; old keyboards are removed if possible when deletion fails. Native buttons use plain text without heart emojis. Telegram does not expose custom pink or fixed white inline button backgrounds; neutral buttons follow the user's Telegram theme. Exact pink and white branding would require a separate Telegram Mini App interface.
+/start -> free/paid -> intro (8 seconds) -> all three photo updates automatically, with individual captions -> signup question -> support link. No Next buttons and no delay between the three photos. All three photos and the question stay visible together until the next step, when they are deleted. Other steps replace the previous bot message after the new message sends successfully. Telegram generally limits message deletion to 48 hours; old keyboards are removed if possible. Native buttons are plain text: Telegram has predefined blue, red and green styles, but no custom pink or fixed white inline background. Exact branding would require a separate Mini App.
 
-Free users see the 60-day trial contact; paid users see a paid-package inquiry. Both reach the same support handle with the prefilled draft: “hello, im interested in the trading bot, how can i get access to it?” The user must press Send in the support chat. The same draft is used by reminder contact buttons. Reminders are opt-in at the contact screen; sent every four hours, up to three by default. Users can stop with /stop, Stop reminders, or I have contacted support. The URL button itself does not tell the bot whether users actually contacted the support account. Restart resets the flow and reminders. The worker must be online for deliveries; overdue messages are processed after a restart, without sending a backlog of reminders.
+Both choices lead to the same free 60-day trial contact screen, using the prefilled draft: “hello, im interested in the trading bot, how can i get access to it?” The user must press Send in the support chat. The final screen does not repeat the risk warning; the welcome and client captions retain risk and context disclosures.
+
+Reminders start automatically on /start, with notice in the welcome message. The first arrives four hours later, including for users who abandon the funnel, with up to three reminders by default. Users can stop with /stop or the Stop reminders button. Telegram does not notify this bot whether a user actually sends a message to support, so opening the support link does not stop reminders. Restart resets the flow and reminder schedule. Existing users retain their prior reminder preferences until /start. The worker must be online for deliveries; overdue messages are processed after restart without a backlog. The SQLite schema migrates automatically to track all three proof messages.
 
 ## Content
 Edit WELCOME, INTRO, STORIES, QUESTION and contact() in bot.py. Images are in images/. The supplied results are labeled as reported, unverified examples; gross profit and balance are not interchangeable. Confirm the testimonials, permissions, amounts, currency and 60-day offer before publishing. No monthly earnings promise is made. This bot is an onboarding and contact funnel, not trading execution or automatic trial activation.
 
 ## Configuration
 - INTRO_SECONDS: default 8
-- STORY_SECONDS: default 20
 - MAX_REMINDERS: default 3
 - SUPPORT_USERNAME: default forexalgosupport (without @)
 - DB_PATH: persistent SQLite location
 
 ## Checks
-Run `python -m py_compile bot.py` for syntax. Live test with your own token: verify both branches, all three images, Next, contact link, reminder opt-in/opt-out, restart and /stop. For an accelerated local reminder test temporarily change REMINDER_SECONDS to 15, and restore it to 4 * 60 * 60 before deployment.
+Run `python -m py_compile bot.py` for syntax. Live test with your own token: verify both branches, all three images automatically, cleanup, contact link, automatic reminders and opt-out, restart and /stop. For an accelerated local reminder test temporarily change REMINDER_SECONDS to 15, and restore it to 4 * 60 * 60 before deployment.
