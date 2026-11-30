@@ -14,17 +14,25 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, BusinessConnection
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / '.env')
 TOKEN = os.getenv('BOT_TOKEN', '').strip()
 SUPPORT = os.getenv('SUPPORT_USERNAME', 'forexalgosupport').strip().lstrip('@')
+SUPPORT_ACCOUNT_ID = int(os.getenv('SUPPORT_ACCOUNT_ID', '0') or '0')
 SUPPORT_MESSAGE = "hello, im interested in the trading bot, how can i get access to it?"
 DB_PATH = Path(os.getenv('DB_PATH', str(ROOT / 'data' / 'bot.sqlite3')))
 INTRO_SECONDS = max(3, int(os.getenv('INTRO_SECONDS', '8')))
 REMINDER_SECONDS = 4 * 60 * 60
+REMINDER_STEP_SECONDS = 3
+REMINDER_MESSAGES = (
+    "Hey,",
+    "hello, you’re online?",
+    "you forget something again",
+    "message admin now and get access to the trading bot now.",
+)
 MAX_REMINDERS = max(1, int(os.getenv('MAX_REMINDERS', '3')))
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger('algolabs')
@@ -85,7 +93,58 @@ class Store:
         )''')
         if 'proof_ids' not in {r[1] for r in self.conn.execute('PRAGMA table_info(users)')}:
             self.conn.execute("ALTER TABLE users ADD COLUMN proof_ids TEXT NOT NULL DEFAULT '[]'")
+        if 'reminder_step' not in {r[1] for r in self.conn.execute('PRAGMA table_info(users)')}:
+            self.conn.execute("ALTER TABLE users ADD COLUMN reminder_step INTEGER NOT NULL DEFAULT 0")
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS analytics (
+            chat_id INTEGER PRIMARY KEY, started_at REAL, free_at REAL, paid_at REAL,
+            yes_at REAL, contact_at REAL, confirmed_at REAL, confirmation_source TEXT
+        )""")
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS support_connections (
+            connection_id TEXT PRIMARY KEY, owner_id INTEGER NOT NULL, enabled INTEGER NOT NULL
+        )""")
+        # Backfill only states actually present in V5; unknown historical timestamps remain 0.
+        self.conn.execute("""INSERT OR IGNORE INTO analytics(chat_id, started_at, free_at, paid_at, yes_at, contact_at)
+            SELECT chat_id, 0, CASE WHEN package='free' THEN 0 END,
+            CASE WHEN package='paid' THEN 0 END, CASE WHEN decision='yes' THEN 0 END,
+            CASE WHEN stage='contact' OR decision IN ('yes','think') OR reminder_count>0 THEN 0 END FROM users""")
         self.conn.commit()
+
+    def event(self, chat_id, field):
+        if field not in ('started_at','free_at','paid_at','yes_at','contact_at'):
+            raise ValueError('Invalid event')
+        self.conn.execute('INSERT OR IGNORE INTO analytics(chat_id) VALUES (?)', (chat_id,))
+        self.conn.execute(f'UPDATE analytics SET {field}=COALESCE({field},?) WHERE chat_id=?', (time.time(), chat_id))
+        self.conn.commit()
+
+    def confirm(self, chat_id, source):
+        result = self.conn.execute("""UPDATE analytics SET confirmed_at=?, confirmation_source=?
+            WHERE chat_id=? AND started_at IS NOT NULL AND confirmed_at IS NULL""", (time.time(), source, chat_id))
+        self.conn.commit()
+        return bool(result.rowcount)
+
+    def eligible(self, chat_id, exact_draft=False):
+        r = self.conn.execute('SELECT started_at,contact_at FROM analytics WHERE chat_id=?',(chat_id,)).fetchone()
+        return bool(r and r['started_at'] is not None and (r['contact_at'] is not None or exact_draft))
+
+    def connection(self, connection):
+        self.conn.execute('INSERT OR REPLACE INTO support_connections VALUES (?,?,?)',
+                          (connection.id, connection.user.id, int(connection.is_enabled)))
+        self.conn.commit()
+
+    def stats(self):
+        excluded = {r[0] for r in self.conn.execute("SELECT owner_id FROM support_connections")}
+        if SUPPORT_ACCOUNT_ID:
+            excluded.add(SUPPORT_ACCOUNT_ID)
+        clause = ' WHERE started_at IS NOT NULL'
+        if excluded:
+            clause += ' AND chat_id NOT IN (' + ','.join('?' for _ in excluded) + ')'
+        return self.conn.execute("""SELECT COUNT(*) AS total, COUNT(free_at) AS free,
+            COUNT(paid_at) AS paid, COUNT(yes_at) AS yes, COUNT(contact_at) AS contact,
+            COUNT(confirmed_at) AS confirmed,
+            COALESCE(SUM(CASE WHEN confirmation_source='business' THEN 1 ELSE 0 END),0) AS automatic,
+            COALESCE(SUM(CASE WHEN confirmation_source='manual' THEN 1 ELSE 0 END),0) AS manual,
+            COALESCE(SUM(CASE WHEN confirmed_at>=? THEN 1 ELSE 0 END),0) AS last24
+            FROM analytics""" + clause, (time.time()-86400,*sorted(excluded))).fetchone()
 
     def get(self, chat_id):
         self.conn.execute('INSERT OR IGNORE INTO users(chat_id) VALUES (?)', (chat_id,))
@@ -125,8 +184,6 @@ def contact_button(package):
 
 def contact_keyboard(row, reminder=False):
     buttons = [contact_button(row['package'])]
-    if reminder and row['reminders']:
-        buttons.append(cb('Stop reminders', 'reminders_off'))
     return kb(*buttons)
 
 async def remove_old(bot, chat_id, message_id):
@@ -159,8 +216,9 @@ async def replace(bot, chat_id, stage, text, markup=None, delay=None):
     await clean_messages(bot, chat_id, [i for i in old if i != sent.message_id])
 
 async def welcome(bot, chat_id):
+    store.event(chat_id, 'started_at')
     store.set(chat_id, package='', decision='', next_due=None, reminders=1,
-              reminder_due=time.time()+REMINDER_SECONDS, reminder_count=0)
+              reminder_due=time.time()+REMINDER_SECONDS, reminder_count=0, reminder_step=0)
     await replace(bot, chat_id, 'welcome', WELCOME,
         kb(cb('Yes, free trial', 'free'), cb('No, paid package', 'paid')))
 
@@ -193,6 +251,87 @@ async def contact(bot, chat_id, reminder=False):
     row = store.get(chat_id)
     text = '<b>Ready to get started?</b>\n\nMessage Our admin for a <b>FREE 60 DAY TRIAL!</b>'
     await replace(bot, chat_id, 'contact', text, contact_keyboard(row, reminder=reminder))
+    store.event(chat_id, 'contact_at')
+
+def support_owner(connection):
+    if SUPPORT_ACCOUNT_ID:
+        return connection.user.id == SUPPORT_ACCOUNT_ID
+    return (connection.user.username or "").casefold() == SUPPORT.casefold()
+
+
+def report_keyboard():
+    return kb(InlineKeyboardButton(text='Refresh Report', callback_data='admin_report', style='success'))
+
+
+def report_text():
+    r = store.stats()
+    rate = 100*r['confirmed']/r['total'] if r['total'] else 0
+    connected = bool(store.conn.execute(
+        'SELECT 1 FROM support_connections WHERE enabled=1 AND (?=0 OR owner_id=?) LIMIT 1',
+        (SUPPORT_ACCOUNT_ID, SUPPORT_ACCOUNT_ID)).fetchone())
+    status = 'Connected (selected chats only)' if connected else 'Not connected / automatic tracking not verified'
+    return (f'<b>AlgoLabs — Conversion Report</b>\n\n'
+            f"Total bot users: <b>{r['total']:,}</b>\n"
+            f"Free trial selected: <b>{r['free']:,}</b>\n"
+            f"Paid package selected: <b>{r['paid']:,}</b>\n"
+            f"Yes, sign me up: <b>{r['yes']:,}</b>\n"
+            f"Reached support screen: <b>{r['contact']:,}</b>\n\n"
+            f"Actually messaged support (confirmed): <b>{r['confirmed']:,}</b>\n"
+            f"Automatically confirmed: {r['automatic']:,}\n"
+            f"Manually confirmed: {r['manual']:,}\n"
+            f"New confirmations, last 24h: {r['last24']:,}\n"
+            f'Support conversion rate: <b>{rate:.2f}%</b>\n\n'
+            f'Business tracking: {status}\n'
+            'Unique users, all-time; package selections can overlap. '
+            'Unobserved support messages and URL clicks are not counted.')
+
+
+@dp.message(Command('WHATSTHEREPORTS', ignore_case=True), F.chat.type == ChatType.PRIVATE)
+async def report_command(message: Message):
+    # Deliberately public aggregate statistics, no user-level information.
+    await message.answer(report_text(), reply_markup=report_keyboard())
+
+
+@dp.callback_query(F.data == 'admin_report', F.message.chat.type == ChatType.PRIVATE)
+async def report_callback(query: CallbackQuery):
+    await query.answer()
+    try:
+        await query.message.edit_text(report_text(), reply_markup=report_keyboard())
+    except TelegramBadRequest as exc:
+        if 'message is not modified' not in str(exc).lower():
+            raise
+
+
+@dp.business_connection()
+async def business_connection(connection: BusinessConnection):
+    if support_owner(connection):
+        store.connection(connection)
+
+
+@dp.business_message()
+async def support_incoming(message: Message, bot: Bot):
+    # Never store message content; only count unique inbound contacts from funnel users.
+    sender = message.from_user
+    if not message.business_connection_id or not sender:
+        return
+    if message.chat.type != ChatType.PRIVATE or sender.is_bot or sender.id != message.chat.id:
+        return
+    if sender.id == SUPPORT_ACCOUNT_ID:
+        return
+    exact = (message.text or '').strip().casefold() == SUPPORT_MESSAGE.casefold()
+    if not store.eligible(sender.id, exact_draft=exact):
+        return
+    # Validate the connection against Telegram, including after a reconnect or restart.
+    connection = await bot.get_business_connection(message.business_connection_id)
+    if not support_owner(connection) or sender.id == connection.user.id:
+        return
+    store.connection(connection)
+    if connection.is_enabled:
+        store.confirm(sender.id, 'business')
+        # Stop follow-ups once actual support contact is observed.
+        async with lock_for(sender.id):
+            store.set(sender.id, reminders=0, reminder_due=None, reminder_step=0)
+
 
 @dp.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
 async def start(message: Message, bot: Bot):
@@ -205,7 +344,7 @@ async def start(message: Message, bot: Bot):
 async def stop(message: Message, bot: Bot):
     chat_id = message.chat.id
     async with lock_for(chat_id):
-        store.set(chat_id, reminders=0, reminder_due=None, next_due=None)
+        store.set(chat_id, reminders=0, reminder_due=None, next_due=None, reminder_step=0)
         await replace(bot, chat_id, 'stopped', 'Reminders stopped.')
         with suppress(TelegramBadRequest, TelegramForbiddenError):
             await bot.delete_message(chat_id, message.message_id)
@@ -223,12 +362,15 @@ async def button(query: CallbackQuery, bot: Bot):
             await welcome(bot, chat_id)
         elif stage == 'welcome' and action in ('free', 'paid'):
             store.set(chat_id, package=action)
+            store.event(chat_id, action + '_at')
             await intro(bot, chat_id)
         elif stage == 'question' and action in ('yes', 'think'):
             store.set(chat_id, decision=action)
+            if action == 'yes':
+                store.event(chat_id, 'yes_at')
             await contact(bot, chat_id)
         elif stage == 'contact' and action in ('reminders_off', 'contacted'):
-            store.set(chat_id, reminders=0, reminder_due=None)
+            store.set(chat_id, reminders=0, reminder_due=None, reminder_step=0)
             await replace(bot, chat_id, 'stopped', 'Reminders stopped.')
 
 async def process_due(bot, chat_id):
@@ -239,17 +381,23 @@ async def process_due(bot, chat_id):
             if row['next_due'] is not None and row['next_due'] <= now:
                 await advance(bot, chat_id)
             elif row['reminders'] and row['reminder_due'] is not None and row['reminder_due'] <= now:
-                count = row['reminder_count'] + 1
-                active = count < MAX_REMINDERS
-                # Persist schedule after successful send; display remaining using updated state.
-                store.set(chat_id, reminder_count=count, reminders=int(active), reminder_due=now+REMINDER_SECONDS if active else None)
-                try:
-                    await contact(bot, chat_id, reminder=True)
-                except Exception:
-                    store.set(chat_id, reminder_count=row['reminder_count'], reminders=1, reminder_due=now+60)
-                    raise
+                step = min(max(row['reminder_step'], 0), len(REMINDER_MESSAGES)-1)
+                last = step == len(REMINDER_MESSAGES)-1
+                markup = kb(contact_button(row['package'])) if last else None
+                await replace(bot, chat_id, 'contact' if last else 'reminder',
+                              REMINDER_MESSAGES[step], markup)
+                if last:
+                    store.event(chat_id, 'contact_at')
+                    count = row['reminder_count'] + 1
+                    active = count < MAX_REMINDERS
+                    store.set(chat_id, reminder_step=0, reminder_count=count,
+                              reminders=int(active),
+                              reminder_due=time.time()+REMINDER_SECONDS if active else None)
+                else:
+                    store.set(chat_id, reminder_step=step+1,
+                              reminder_due=time.time()+REMINDER_STEP_SECONDS)
         except TelegramForbiddenError:
-            store.set(chat_id, reminders=0, reminder_due=None, next_due=None)
+            store.set(chat_id, reminders=0, reminder_due=None, next_due=None, reminder_step=0)
         except TelegramRetryAfter as exc:
             retry = time.time()+exc.retry_after+1
             if row['next_due'] is not None:
@@ -275,7 +423,7 @@ async def scheduler(bot):
             raise
         except Exception:
             log.exception('Scheduler error')
-        await asyncio.sleep(1 if due else 3)
+        await asyncio.sleep(0.5 if due else 1)
 
 async def main():
     global store
