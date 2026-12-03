@@ -33,7 +33,9 @@ REMINDER_MESSAGES = (
     "you forget something again",
     "message admin now and get access to the trading bot now.",
 )
-MAX_REMINDERS = max(1, int(os.getenv('MAX_REMINDERS', '3')))
+MAX_REMINDERS = max(0, int(os.getenv('MAX_REMINDERS', '3')))
+# 0 means unlimited rounds; positive values retain the configured cap.
+SCHEDULER_POLL_SECONDS = 0.25
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger('algolabs')
 dp = Dispatcher()
@@ -107,7 +109,18 @@ class Store:
             SELECT chat_id, 0, CASE WHEN package='free' THEN 0 END,
             CASE WHEN package='paid' THEN 0 END, CASE WHEN decision='yes' THEN 0 END,
             CASE WHEN stage='contact' OR decision IN ('yes','think') OR reminder_count>0 THEN 0 END FROM users""")
+        # Repair active legacy records without a due timestamp; never revive opt-outs.
+        self.conn.execute("""UPDATE users SET reminder_due=?
+            WHERE reminders=1 AND reminder_due IS NULL AND stage!='stopped'""", (time.time()+REMINDER_SECONDS,))
         self.conn.commit()
+
+    def reminder_stats(self):
+        return self.conn.execute("""SELECT
+            COALESCE(SUM(reminders=1 AND reminder_due IS NOT NULL),0) AS active,
+            COALESCE(SUM(reminders=1 AND reminder_due<=?),0) AS due,
+            COALESCE(SUM(reminders=1 AND reminder_step>0),0) AS in_progress,
+            COALESCE(SUM(reminder_count),0) AS rounds
+            FROM users""", (time.time(),)).fetchone()
 
     def event(self, chat_id, field):
         if field not in ('started_at','free_at','paid_at','yes_at','contact_at'):
@@ -157,12 +170,16 @@ class Store:
             self.conn.execute('UPDATE users SET ' + ', '.join(f'{k}=?' for k in values) + ' WHERE chat_id=?', (*values.values(), chat_id))
             self.conn.commit()
 
-    def due(self):
+    def due(self, in_flight=()):
         now = time.time()
+        excluded = ''
+        if in_flight:
+            excluded = ' AND chat_id NOT IN (' + ','.join('?' for _ in in_flight) + ')'
         return self.conn.execute('''SELECT chat_id FROM users WHERE
-            (next_due IS NOT NULL AND next_due<=?) OR
-            (reminders=1 AND reminder_due IS NOT NULL AND reminder_due<=?)
-            ORDER BY COALESCE(next_due, reminder_due) LIMIT 50''', (now, now)).fetchall()
+            ((next_due IS NOT NULL AND next_due<=?) OR
+            (reminders=1 AND reminder_due IS NOT NULL AND reminder_due<=?))'''
+            + excluded + ' ORDER BY MIN(COALESCE(next_due, 1e20), COALESCE(reminder_due, 1e20)) LIMIT 50',
+            (now, now, *in_flight)).fetchall()
 
 store = None
 
@@ -203,7 +220,7 @@ async def clean_messages(bot, chat_id, ids):
     for message_id in dict.fromkeys(ids):
         if message_id:
             try:
-                await remove_old(bot, chat_id, message_id)
+                await asyncio.wait_for(remove_old(bot, chat_id, message_id), timeout=5)
             except Exception:
                 log.exception('Old message cleanup failed')
 
@@ -217,8 +234,11 @@ async def replace(bot, chat_id, stage, text, markup=None, delay=None):
 
 async def welcome(bot, chat_id):
     store.event(chat_id, 'started_at')
-    store.set(chat_id, package='', decision='', next_due=None, reminders=1,
-              reminder_due=time.time()+REMINDER_SECONDS, reminder_count=0, reminder_step=0)
+    confirmed = store.conn.execute('SELECT confirmed_at FROM analytics WHERE chat_id=?', (chat_id,)).fetchone()
+    active = not (confirmed and confirmed['confirmed_at'] is not None)
+    store.set(chat_id, package='', decision='', next_due=None, reminders=int(active),
+              reminder_due=time.time()+REMINDER_SECONDS if active else None,
+              reminder_count=0, reminder_step=0)
     await replace(bot, chat_id, 'welcome', WELCOME,
         kb(cb('Yes, free trial', 'free'), cb('No, paid package', 'paid')))
 
@@ -265,6 +285,7 @@ def report_keyboard():
 
 def report_text():
     r = store.stats()
+    rs = store.reminder_stats()
     rate = 100*r['confirmed']/r['total'] if r['total'] else 0
     connected = bool(store.conn.execute(
         'SELECT 1 FROM support_connections WHERE enabled=1 AND (?=0 OR owner_id=?) LIMIT 1',
@@ -281,6 +302,10 @@ def report_text():
             f"Manually confirmed: {r['manual']:,}\n"
             f"New confirmations, last 24h: {r['last24']:,}\n"
             f'Support conversion rate: <b>{rate:.2f}%</b>\n\n'
+            f"Active reminders: {rs['active']:,}\n"
+            f"Reminder users currently due: {rs['due']:,}\n"
+            f"Reminder sequences in progress: {rs['in_progress']:,}\n"
+            f"Completed reminder rounds: {rs['rounds']:,}\n\n"
             f'Business tracking: {status}\n'
             'Unique users, all-time; package selections can overlap. '
             'Unobserved support messages and URL clicks are not counted.')
@@ -373,57 +398,106 @@ async def button(query: CallbackQuery, bot: Bot):
             store.set(chat_id, reminders=0, reminder_due=None, reminder_step=0)
             await replace(bot, chat_id, 'stopped', 'Reminders stopped.')
 
+@dp.message(Command('testreminder', ignore_case=True), F.chat.type == ChatType.PRIVATE)
+async def test_reminder(message: Message, bot: Bot):
+    """An explicit, self-only test. No effect on other users."""
+    chat_id = message.chat.id
+    async with lock_for(chat_id):
+        row = store.get(chat_id)
+        # Prevent a reporter who never used the funnel being silently enrolled.
+        if not store.conn.execute(
+            'SELECT 1 FROM analytics WHERE chat_id=? AND started_at IS NOT NULL', (chat_id,)
+        ).fetchone():
+            await message.answer('Send /start first, then /testreminder.')
+            return
+        # Explicit test restarts the reminder cycle in this chat only.
+        store.set(chat_id, reminders=1, reminder_count=0, reminder_step=0,
+                  reminder_due=time.time(), next_due=None)
+        log.info('Self-test requested for chat %s', chat_id)
+        with suppress(TelegramBadRequest, TelegramForbiddenError):
+            await bot.delete_message(chat_id, message.message_id)
+
+
+async def deliver_reminder_step(bot, chat_id, row):
+    step = min(max(row['reminder_step'], 0), len(REMINDER_MESSAGES)-1)
+    last = step == len(REMINDER_MESSAGES)-1
+    markup = kb(contact_button(row['package'])) if last else None
+    old = [row['last_message'], *json.loads(row['proof_ids'])]
+    sent = await bot.send_message(chat_id, REMINDER_MESSAGES[step], reply_markup=markup)
+    delivered_at = time.time()
+    # Save the next step and the new message ID together, before cleanup.
+    # This avoids repeating an already-delivered step after slow deletion/restarts.
+    fields = dict(stage='contact' if last else 'reminder',
+                  last_message=sent.message_id, proof_ids='[]', next_due=None)
+    if last:
+        count = row['reminder_count'] + 1
+        active = MAX_REMINDERS == 0 or count < MAX_REMINDERS
+        fields.update(reminder_step=0, reminder_count=count, reminders=int(active),
+                      reminder_due=delivered_at+REMINDER_SECONDS if active else None)
+    else:
+        fields.update(reminder_step=step+1, reminder_due=delivered_at+REMINDER_STEP_SECONDS)
+    store.set(chat_id, **fields)
+    if last:
+        store.event(chat_id, 'contact_at')
+    log.info('Reminder sent chat=%s step=%d/%d round=%d next_due=%s',
+             chat_id, step+1, len(REMINDER_MESSAGES), row['reminder_count']+1,
+             fields['reminder_due'])
+    await clean_messages(bot, chat_id, [i for i in old if i != sent.message_id])
+
+
 async def process_due(bot, chat_id):
     async with lock_for(chat_id):
         row = store.get(chat_id)
         now = time.time()
+        field = None
         try:
             if row['next_due'] is not None and row['next_due'] <= now:
+                field = 'next_due'
                 await advance(bot, chat_id)
             elif row['reminders'] and row['reminder_due'] is not None and row['reminder_due'] <= now:
-                step = min(max(row['reminder_step'], 0), len(REMINDER_MESSAGES)-1)
-                last = step == len(REMINDER_MESSAGES)-1
-                markup = kb(contact_button(row['package'])) if last else None
-                await replace(bot, chat_id, 'contact' if last else 'reminder',
-                              REMINDER_MESSAGES[step], markup)
-                if last:
-                    store.event(chat_id, 'contact_at')
-                    count = row['reminder_count'] + 1
-                    active = count < MAX_REMINDERS
-                    store.set(chat_id, reminder_step=0, reminder_count=count,
-                              reminders=int(active),
-                              reminder_due=time.time()+REMINDER_SECONDS if active else None)
-                else:
-                    store.set(chat_id, reminder_step=step+1,
-                              reminder_due=time.time()+REMINDER_STEP_SECONDS)
+                field = 'reminder_due'
+                await deliver_reminder_step(bot, chat_id, row)
         except TelegramForbiddenError:
+            log.info('Delivery forbidden chat=%s; stopping reminders', chat_id)
             store.set(chat_id, reminders=0, reminder_due=None, next_due=None, reminder_step=0)
         except TelegramRetryAfter as exc:
-            retry = time.time()+exc.retry_after+1
-            if row['next_due'] is not None:
-                store.set(chat_id, next_due=retry)
-            elif row['reminders']:
-                store.set(chat_id, reminder_due=retry)
+            if field:
+                store.set(chat_id, **{field: time.time()+exc.retry_after+1})
+            log.warning('Telegram rate limit chat=%s; retry in %ss', chat_id, exc.retry_after)
         except Exception:
             log.exception('Scheduled delivery failed for chat %s', chat_id)
-            if row['next_due'] is not None:
-                store.set(chat_id, next_due=time.time()+60)
-            elif row['reminders']:
-                store.set(chat_id, reminder_due=time.time()+60)
+            if field:
+                store.set(chat_id, **{field: time.time()+30})
+
 
 async def scheduler(bot):
-    while True:
-        due = []
-        try:
-            due = store.due()
-            # One task per distinct chat, with bounded batch size.
-            if due:
-                await asyncio.gather(*(process_due(bot, r['chat_id']) for r in due))
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception('Scheduler error')
-        await asyncio.sleep(0.5 if due else 1)
+    # Independent tasks: a slow or rate-limited chat cannot delay every user's timer.
+    in_flight = {}
+    log.info('Reminder scheduler started interval=%ss step=%ss max_rounds=%s active=%s',
+             REMINDER_SECONDS, REMINDER_STEP_SECONDS, MAX_REMINDERS, store.reminder_stats()['active'])
+    try:
+        while True:
+            try:
+                for chat_id, task in list(in_flight.items()):
+                    if task.done():
+                        in_flight.pop(chat_id)
+                        try:
+                            task.result()
+                        except Exception:
+                            log.exception('Reminder task failed chat=%s', chat_id)
+                capacity = max(0, 50-len(in_flight))
+                if capacity:
+                    for row in store.due(tuple(in_flight))[:capacity]:
+                        chat_id = row['chat_id']
+                        in_flight[chat_id] = asyncio.create_task(process_due(bot, chat_id))
+            except Exception:
+                log.exception('Scheduler error')
+            await asyncio.sleep(SCHEDULER_POLL_SECONDS)
+    finally:
+        for task in in_flight.values():
+            task.cancel()
+        await asyncio.gather(*in_flight.values(), return_exceptions=True)
+
 
 async def main():
     global store
